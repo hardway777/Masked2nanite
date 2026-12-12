@@ -1,6 +1,7 @@
 # Masked2Nanite - free Blender script: cut alpha-masked cards down to their silhouette
 
 Foliage cards waste a lot of geometry. The typical grass or bush card is a rectangle with a photo on it: a good chunk of the quads sits in fully transparent space, and every one of them still gets submitted and rasterized. Masked pixels cost overdraw even where nothing shows. Before the mesh goes into Nanite, I want the geometry to match the texture - without modeling every blade by hand or running a grid decimate and hoping for the best.
+<img width="1792" height="1232" alt="image" src="https://github.com/user-attachments/assets/8ae89cb5-fc48-4ea1-9d97-b9bde192dbeb" />
 
 So I wrote a script that cuts the card in vector space instead of on a grid:
 
