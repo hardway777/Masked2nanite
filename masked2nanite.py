@@ -1,4 +1,4 @@
-# Masked2Nanite v2.2 - vector cutting of alpha-masked card meshes inside Blender.
+# Masked2Nanite v2.5 - vector cutting of alpha-masked card meshes inside Blender.
 # Open this file in the Text Editor and press Run Script. Panel: N > Masked2Nanite.
 #
 # Highlights:
@@ -9,13 +9,17 @@
 # - Vectorization: marching squares over the alpha field at the threshold level
 #   (sub-pixel contour, no pixel staircase) -> Chaikin smoothing ->
 #   Douglas-Peucker simplification (cm) -> outline resampling at a given step (cm).
+# - Every closed contour is tessellated in its own call, so touching or
+#   crossing blade contours are never stitched into a web; holes stay holes.
+# - Generated triangles are kept only where the card had geometry and the
+#   alpha is solid - no black filler over transparent gaps.
 # - "Plane angle": maximum normal deviation inside one island.
 # - Nanite-friendly output: no wasted transparent geometry around the silhouette.
 
 bl_info = {
     "name": "Masked2Nanite",
     "author": "Ksyusha",
-    "version": (2, 2),
+    "version": (2, 5),
     "blender": (4, 0, 0),
     "location": "View3D > N-Panel > Masked2Nanite",
     "description": "Cut alpha-masked card meshes into tight low-poly silhouettes ready for Unreal Nanite",
@@ -26,6 +30,7 @@ import bpy
 import bmesh
 import numpy as np
 from mathutils import Vector
+from mathutils.geometry import tessellate_polygon
 import time
 from math import radians
 from collections import defaultdict
@@ -163,22 +168,15 @@ def resample(loop, step):
     return np.stack([np.interp(t, L, closed[:, 0]), np.interp(t, L, closed[:, 1])], axis=1)
 
 
-def polygon_area(loop):
-    x = loop[:, 0]; y = loop[:, 1]
-    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
-
-
-def bridge_loops(loops):
-    """Merge outer loop + holes into one polygon by nearest-point bridging."""
-    if not loops:
-        return None
-    loops = sorted(loops, key=lambda L: -abs(polygon_area(L)))
-    poly = loops[0]
-    for hole in loops[1:]:
-        d = ((poly[:, None, :] - hole[None, :, :]) ** 2).sum(-1)
-        i, j = np.unravel_index(int(np.argmin(d)), d.shape)
-        poly = np.concatenate([poly[:i + 1], hole[j:], hole[:j + 1], poly[i:]], axis=0)
-    return poly
+def dedupe_loop(loop):
+    """Drop consecutive duplicate points from a closed loop."""
+    out = [loop[0]]
+    for p in loop[1:]:
+        if np.linalg.norm(p - out[-1]) > 1e-12:
+            out.append(p)
+    if len(out) > 1 and np.linalg.norm(out[0] - out[-1]) <= 1e-12:
+        out.pop()
+    return np.asarray(out, dtype=np.float64)
 
 
 # ------------------------------------------------------------ island logic --
@@ -403,13 +401,10 @@ class M2N_OT_cut(bpy.types.Operator):
         crop = field[y0:y1, x0:x1]
         loops = marching_squares(crop, thr)
         loops = [np.stack([(L[:, 0] + x0) / w, (L[:, 1] + y0) / h], axis=1) for L in loops]
-        loops = [L for L in loops if len(L) >= 3]
-        poly = bridge_loops(loops)
-        if poly is None:
-            self._cache[sig]['loops'] = []
-            return
-        poly = chaikin(poly, self._params['smooth'])
-        self._cache[sig]['loops'] = poly
+        # contours stay separate: merging them into one self-touching polygon
+        # lets smoothing pull the bridge paths apart and the fill cover gaps
+        loops = [chaikin(L, self._params['smooth']) for L in loops if len(L) >= 3]
+        self._cache[sig]['loops'] = loops
 
     def _apply_obj(self, context, entry):
         obj = entry['obj']
@@ -417,6 +412,11 @@ class M2N_OT_cut(bpy.types.Operator):
         step_cm = self._params['step_cm']
         simplify_cm = self._params['simplify_cm']
         angle = self._params['angle']
+        af = self._alpha_field(entry.get('image') or '')
+        if af is None:
+            entry['report'] = 'skipped (alpha image unavailable)'
+            return
+        field, w, h = af
         m3 = obj.matrix_world.to_3x3()
         bm = bmesh.new()
         bm.from_mesh(obj.data)
@@ -436,7 +436,6 @@ class M2N_OT_cut(bpy.types.Operator):
             cached = self._cache.get(sig)
             if cached is None:
                 continue
-            # cached_loops is [] or an Nx2 ndarray; `not` on ndarray is ambiguous.
             cached_loops = cached.get('loops')
             if cached_loops is None or len(cached_loops) == 0:
                 continue
@@ -457,28 +456,97 @@ class M2N_OT_cut(bpy.types.Operator):
                 continue
             step_uv = (step_cm / 100.0) / min(lu, lv)
             tol_uv = (simplify_cm / 100.0) / ((lu + lv) * 0.5)
-            poly = resample(np.asarray(cached_loops), step_uv)
-            poly = simplify_dp(poly, tol_uv)
-            if len(poly) < 3:
-                continue
-            loop_verts = []
-            vert_uv = {}
-            for p in poly:
-                co = u_row * float(p[0]) + v_row * float(p[1]) + origin
-                v = bm.verts.new(co)
-                loop_verts.append(v)
-                vert_uv[v] = (float(p[0]), float(p[1]))
-            loop_edges = []
-            for i in range(len(loop_verts)):
-                loop_edges.append(bm.edges.new((loop_verts[i], loop_verts[(i + 1) % len(loop_verts)])))
-            try:
-                res = bmesh.ops.triangle_fill(bm, use_beauty=True,
-                                              edges=loop_edges, normal=isl['normal'])
-            except Exception:
-                res = bmesh.ops.triangle_fill(bm, use_beauty=False,
-                                              edges=loop_edges, normal=isl['normal'])
 
-            faces = [g for g in res['geom'] if isinstance(g, bmesh.types.BMFace)]
+            loops2d = []
+            for raw_loop in cached_loops:
+                poly = dedupe_loop(np.asarray(raw_loop, dtype=np.float64))
+                if len(poly) < 3:
+                    continue
+                poly = resample(poly, step_uv)
+                poly = simplify_dp(poly, tol_uv)
+                if len(poly) >= 3:
+                    loops2d.append(poly)
+            if not loops2d:
+                continue
+
+            # original island triangles in UV space: the cut must never leave
+            # this footprint
+            orig_uv_tris = []
+            for f in isl['faces']:
+                f_uvs = [Vector((l[uvlay].uv.x, l[uvlay].uv.y)) for l in f.loops]
+                for k in range(1, len(f_uvs) - 1):
+                    orig_uv_tris.append((f_uvs[0], f_uvs[k], f_uvs[k + 1]))
+
+            def _pt_in_tri(p, a, b, c):
+                v0 = c - a
+                v1 = b - a
+                v2 = p - a
+                d00 = v0.dot(v0)
+                d01 = v0.dot(v1)
+                d11 = v1.dot(v1)
+                d20 = v2.dot(v0)
+                d21 = v2.dot(v1)
+                denom = d00 * d11 - d01 * d01
+                if abs(denom) < 1e-12:
+                    return False
+                inv = 1.0 / denom
+                u = (d11 * d20 - d01 * d21) * inv
+                v = (d00 * d21 - d01 * d20) * inv
+                return u >= -1e-4 and v >= -1e-4 and u + v <= 1.0 + 1e-4
+
+            def _in_island_uv(pt):
+                for a, b, c in orig_uv_tris:
+                    if _pt_in_tri(pt, a, b, c):
+                        return True
+                return False
+
+            rings = []
+            vert_uv = {}
+            for poly in loops2d:
+                uv_ring = []
+                ring_verts = []
+                for p in poly:
+                    u_val, v_val = float(p[0]), float(p[1])
+                    co = u_row * u_val + v_row * v_val + origin
+                    v = bm.verts.new(co)
+                    ring_verts.append(v)
+                    vert_uv[v] = (u_val, v_val)
+                    uv_ring.append(Vector((u_val, v_val, 0.0)))
+                rings.append((uv_ring, ring_verts))
+
+            if not rings:
+                continue
+
+            faces = []
+            for uv_ring, ring_verts in rings:
+                # one tessellate call per contour: scanfill treats all input
+                # polylines as a single edge net, so touching/crossing blade
+                # contours get stitched into a web of sliver faces spanning
+                # the transparent gaps between blades
+                tris = tessellate_polygon([uv_ring])
+                for i0, i1, i2 in tris:
+                    v0, v1, v2 = ring_verts[i0], ring_verts[i1], ring_verts[i2]
+                    uv0 = vert_uv[v0]
+                    uv1 = vert_uv[v1]
+                    uv2 = vert_uv[v2]
+                    cu = (uv0[0] + uv1[0] + uv2[0]) / 3.0
+                    cv = (uv0[1] + uv1[1] + uv2[1]) / 3.0
+                    # keep the triangle only where the original card had geometry
+                    if not _in_island_uv(Vector((cu, cv))):
+                        continue
+                    # ...and where the alpha is solid: anything over a
+                    # transparent gap would render as a black filler face
+                    cx = min(max(int(cu * w), 0), w - 1)
+                    cy = min(max(int(cv * h), 0), h - 1)
+                    if float(field[cy, cx]) < thr:
+                        continue
+                    try:
+                        f = bm.faces.new((v0, v1, v2))
+                        faces.append(f)
+                    except ValueError:
+                        pass
+
+            bm.normal_update()
             for f in faces:
                 if float(f.normal.dot(isl['normal'])) < 0:
                     f.normal_flip()
